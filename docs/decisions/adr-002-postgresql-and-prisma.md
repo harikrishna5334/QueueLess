@@ -13,14 +13,22 @@ We need a primary data persistence solution that provides type-safe query genera
 QueueLess will use **PostgreSQL (v16+)** as the primary relational database, accessed via **Prisma ORM** for day-to-day schema modeling, migrations, and type-safe query execution.
 
 To support advanced PostgreSQL features that the Prisma Schema DSL does not natively express, migrations will be managed using a **hybrid approach**:
-1. Standard entity tables, foreign keys, and indexes are defined in `schema.prisma`.
-2. Advanced engine constraints are created via custom raw SQL migrations (`npx prisma migrate dev --create-only`):
+1. Standard entity tables, foreign keys, and indexes are defined in `schema.prisma` (with Prisma migrations canonical).
+2. `QueueToken.appointmentId` uniqueness uses Prisma `@unique(map: "uq_queue_tokens_appointment_id")` (not a partial unique index).
+3. Advanced engine constraints and triggers are created via custom raw SQL migrations (`npx prisma migrate dev --create-only`):
    - `CREATE EXTENSION IF NOT EXISTS btree_gist;`
-   - `EXCLUDE USING gist (provider_id WITH =, tstzrange(start_time, end_time, '[)') WITH &&) WHERE (status != 'VOIDED')`
-   - `CREATE UNIQUE INDEX single_active_call_per_session ON queue_tokens(queue_session_id) WHERE status IN ('CALLED', 'IN_SERVICE')`
-   - `CHECK (start_time < end_time)` and `CHECK (duration_minutes > 0)`
-   - Composite foreign key binding `Provider` to `OrganizationMembership` on `(user_id, organization_id, role)` with `role = 'PROVIDER'`.
-   - Immutable audit trigger `trg_audit_events_immutable` raising SQLSTATE `P0001` (`raise_exception`) on `UPDATE` or `DELETE` (triggers protect against application bugs, but do not prevent modifications by database superusers or database owners).
+   - `uq_appointments_provider_time_exclusion`: `EXCLUDE USING gist (provider_id WITH =, tstzrange(scheduled_start_time, scheduled_end_time, '[)') WITH &&) WHERE (status IN ('BOOKED', 'CHECKED_IN'))`
+   - `uq_appointments_patient_time_exclusion`: `EXCLUDE USING gist (patient_id WITH =, tstzrange(scheduled_start_time, scheduled_end_time, '[)') WITH &&) WHERE (status IN ('BOOKED', 'CHECKED_IN'))`
+   - `uq_provider_session_time_exclusion`: `EXCLUDE USING gist (provider_id WITH =, tstzrange(start_time, end_time, '[)') WITH &&) WHERE (status != 'VOIDED')`
+   - `single_active_call_per_session`: `CREATE UNIQUE INDEX single_active_call_per_session ON queue_tokens(queue_session_id) WHERE status IN ('CALLED', 'IN_SERVICE')`
+   - `CHECK` constraints (`start_time < end_time`, `duration_minutes > 0`, `scheduled_start_time < scheduled_end_time`, `QueueToken` patient/walk-in identity exclusivity, same-day availability/exception interval checks).
+   - Composite foreign key binding `Provider` to `OrganizationMembership` on `(user_id, organization_id, role)` (`role = 'PROVIDER'`, `ON DELETE RESTRICT`), and `Provider.location_id -> locations(id) ON DELETE RESTRICT`.
+   - Immutable audit trigger `trg_audit_events_immutable` rejecting `UPDATE` and `DELETE` on `audit_events` (`actor_user_id` and `organization_id` FKs `ON DELETE RESTRICT`). Do not map every SQLSTATE `P0001` to an audit immutability error; identify the trigger error using a stable message contract or verified custom SQLSTATE. (Triggers protect against application bugs, but do not prevent modifications by database superusers or database owners.)
+
+### Database Roles and Privilege Separation
+- Separate **bootstrap administrator** role, **migration** role (`DATABASE_MIGRATION_URL`), and **restricted runtime** role (`DATABASE_URL`, `queueless_app`), with a separate shadow database provisioned for Prisma migrations.
+- `queueless_app` has `SELECT` and `INSERT` only on `audit_events` (`REVOKE UPDATE, DELETE, TRUNCATE`), cannot alter schema or own the audit table, and has no `SUPERUSER`, `CREATEDB`, `CREATEROLE`, or `BYPASSRLS` privileges.
+- Production migration credentials are available only to deployment jobs, never to the API runtime service; identical role separation is enforced in local, CI, and production environments.
 
 ## Alternatives Considered
 - **TypeORM / Type-Safe Query Builders (Kysely / Knex)**: Kysely offers excellent SQL control, but Prisma provides superior schema declaration clarity, type inference, and built-in migration tooling.

@@ -8,10 +8,10 @@ QueueLess is a portfolio-grade appointment and live-queue management platform de
 
 | Actor | Description & Role | Primary Capabilities |
 | :--- | :--- | :--- |
-| **Patient (Authenticated)** | Self-registered public user. Universal platform identity. | Discovers clinics and services; books non-overlapping appointments; checks in up to 15 min prior; monitors personal queue status via authenticated JWT session; cancels bookings/tokens. |
-| **Guest Walk-In (Unauthenticated)** | In-person visitor without a platform user account. | Joins open queue at clinic kiosk/desk; receives physical token number and 256-bit CSPRNG tracking secret; monitors live queue position via private tracking URL (`X-Queue-Tracking-Token` header). |
-| **Provider** | Clinician associated with an organization via `PROVIDER` membership. | Manages daily shift queues; advances queue tokens (calls next, starts service, skips absent patients, recalls eligible patients, completes service); views live waiting room rosters. |
-| **Organization Administrator** | Staff member holding `ORG_ADMIN` membership in an organization. | Manages clinic locations, services, and provider profiles; schedules queue shifts; voids pre-operational accidental sessions; deactivates providers with coordinated row locking; executes administrative token reinstatements. |
+| **Patient (Authenticated)** | Self-registered public user. Universal platform identity. | Discovers clinics, services, and available booking slots; books and reschedules appointments (`BOOKED`); checks in within `[Start - 15m, Start + 15m]`; monitors personal queue status via `GET /api/v1/queue-tokens/:tokenId/tracking`; cancels own bookings/tokens. |
+| **Guest Walk-In (Unauthenticated)** | In-person visitor without a platform user account. | Joins open queue via clinic kiosk/desk (`POST /api/v1/queue-sessions/:sessionId/walk-ins`); receives sequential token number and 256-bit CSPRNG tracking secret; monitors live PII-free queue status via `GET /api/v1/public/queue-tracking` (`X-Queue-Tracking-Token` header). |
+| **Provider** | Clinician assigned to one clinic location (`Provider.locationId`) and anchored to `PROVIDER` membership. | Manages assigned shift queues (open, pause, resume, close); calls next patient; starts service (`< 5m`); skips absent patients; recalls skipped patients; completes or aborts consultations; reinstates eligible `PATIENT_DEPARTED` tokens. |
+| **Organization Administrator** | Staff member holding `ORG_ADMIN` membership in an organization. | Manages clinic locations, services, provider accounts (new or existing verified `User`), and availability/exceptions; schedules or voids sessions; deactivates providers (`FOR UPDATE`); inspects org-scoped `AuditEvent` history (`GET /api/v1/organizations/:organizationId/audit-events`); reinstates eligible `PATIENT_DEPARTED` tokens. |
 
 ## System Context Diagram (C4 Level 1)
 
@@ -28,13 +28,13 @@ flowchart TD
         DB[(PostgreSQL Database<br>Prisma ORM & Raw Constraints)]
     end
 
-    Patient -->|"Books appointments, checks in, views queue"| WebClient
-    WalkIn -->|"Scans QR code / tracks guest token (Header Auth)"| WebClient
-    Provider -->|"Calls next, skips, completes consultations"| WebClient
-    Admin -->|"Manages providers, services, voids sessions"| WebClient
+    Patient -->|"Books/reschedules appointments, checks in, tracks token"| WebClient
+    WalkIn -->|"Polls PII-free public tracking via X-Queue-Tracking-Token"| WebClient
+    Provider -->|"Calls next, starts service, skips, recalls, completes"| WebClient
+    Admin -->|"Manages org setup, providers, shifts, audit history"| WebClient
 
-    WebClient -->|"REST API Requests (/api/v1/) with JWT or Tracking Header"| APIServer
-    APIServer -->|"Queries, Row Locks, Transactions, Exclusion Constraints"| DB
+    WebClient -->|"REST API (/api/v1/) with Bearer JWT, HttpOnly Cookie+CSRF, or Tracking Header"| APIServer
+    APIServer -->|"Queries, Row Locks (FOR UPDATE/SHARE), Exclusion Constraints"| DB
 ```
 
 ## Phase 1 Boundary

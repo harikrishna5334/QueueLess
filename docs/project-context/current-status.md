@@ -1,41 +1,54 @@
 # QueueLess - Current Status
 
-**Last updated:** 2026-11-04  
-**Current phase:** Phase 0 - Complete (Phase 1 Not Started)  
-**Status:** Phase 0 approved and complete on 2026-11-04. ADR-004 accepted with Option 1 selected (In-Memory Access Token + HttpOnly Refresh Cookie). Phase 1 is not started; Phase 1 implementation is awaiting explicit project-owner authorization.
+- **Last updated:** 2026-11-27
+- **Baseline commit:** `e74298b38464bbc77ceb334d3ecdea1ef8cdbc4a` (`master`)
+- **Current phase:** Phase 0 - Approved & Documentation Reconciled (Phase 1 Not Started)
+- **Status:** Phase 0 baseline approved on 2026-11-04 and documentation-only reconciled on 2026-11-27 across all canonical specs and ADRs. Phase 1 implementation is not started and awaits explicit project-owner authorization (plus resolution of two explicitly open Appointment synchronization items).
 
 ## Verified facts
 
-- The project constitution is preserved in `AGENTS.md` and updated with verified domain rules and locking protocols.
-- Repository hygiene files (`.gitignore`, `LICENSE`, `SECURITY.md`) are present and verified; `Report/` and `*.diff` excluded in `.gitignore`.
-- All Markdown files verified as valid UTF-8 without BOM or mojibake strings on disk.
-- Appointment check-in window standardized everywhere: opens at `scheduledStartTime - 15 minutes`, closes at `scheduledStartTime + 15 minutes` (`APPOINTMENT_CHECKIN_GRACE_MINUTES = 15`). A BOOKED appointment not checked in by deadline may transition to `NO_SHOW`. Check-in window does not extend to `scheduledEndTime`.
-- Skipped-token return window boundary standardized: recall allowed through `NOW() <= skippedAt + 30 minutes`; `NO_SHOW_UNRESPONSIVE` permitted only when `NOW() > skippedAt + 30 minutes`; defaults to `UNSERVED_CLINIC_CLOSED` if session closes before 30 minutes expire.
-- Concurrency and data integrity designs are finalized:
-  - Provider row canonical coordination lock (`FOR UPDATE` on deactivation vs. `FOR SHARE` on booking and session creation).
-  - Global lock acquisition hierarchy: `Organization -> Provider -> OrganizationMembership -> QueueSession -> Appointment -> QueueToken`. Deterministic primary-key ordering (`ORDER BY id ASC`) enforced for multi-row locks.
-  - Multi-table transaction lock consistency: The analyzed queue lifecycle paths follow their documented lock acquisition order and deterministic primary-key ordering, subject to the stated transaction assumptions. This is not a proof of application-wide deadlock freedom. Start Service and Session Closure resolve both race orderings deterministically (Race A: Start Service transitions first, Closure aborts with `ACTIVE_CONSULTATION_IN_PROGRESS`; Race B: Closure closes session first, Start Service rejects on closed session with `QUEUE_SESSION_CLOSED`). Operations omitting `QueueSession` lock are documented and verified safe.
-  - Dynamic wait-time estimation refined: per-token `durationMinutesSnapshot` summation for mixed-service queues. For `IN_SERVICE`, elapsed consultation time starts at `serviceStartedAt` (clamped to 0 if overrunning); for `CALLED`, the consultation may not have started, so elapsed time since `calledAt` is not subtracted, and the estimate is documented as less certain until service starts.
-  - QueueSession row-level lock (`FOR UPDATE`) serializes Call Next, Session Closure, and Token Reinstatement.
-  - Reinstatement protocol: acquires `QueueSession FOR UPDATE`, re-verifies session status is `OPEN`, then restores token at queue tail (`queue_order_time = NOW()`).
-  - Session closure protocol: follows strict lock hierarchy `QueueSession -> Appointment (in PK order) -> QueueToken (in PK order)`. Acquires `QueueSession FOR UPDATE`, verifies no active consultation in progress, identifies records without premature token locks, locks linked `Appointment` rows in PK order, locks affected `QueueToken` rows in PK order, revalidates states under lock (mandatory post-lock check immediately aborts and rolls back with HTTP 409 and error code `ACTIVE_CONSULTATION_IN_PROGRESS` if ANY token transitioned to `IN_SERVICE` concurrently, because Start Service locks QueueToken without locking QueueSession and can race with closure), atomically resolves all unresolved tokens according to the closure matrix (`WAITING` tokens deterministically resolve to `UNSERVED_CLINIC_CLOSED` and never `NO_SHOW`; voluntary departures `PATIENT_DEPARTED` recorded during open session; expired `CALLED`/`SKIPPED` to `NO_SHOW_UNRESPONSIVE`; unexpired to `UNSERVED_CLINIC_CLOSED`; distinct appointment vs. walk-in outcomes), sets `CLOSED`, and commits atomically.
-  - Call Next query uses valid PostgreSQL syntax (`ORDER BY ... LIMIT 1 FOR UPDATE SKIP LOCKED`) on `queue_session_id`. `QueueSession FOR UPDATE` serves as primary serializer; `SKIP LOCKED` skips rows locked by concurrent transactions without affecting non-locking queries; partial unique index (`status IN ('CALLED', 'IN_SERVICE')`) provides engine-level defense in depth.
-  - QueueSession range exclusion predicate standardized to `WHERE (status != 'VOIDED')` using half-open `[start_time, end_time)` intervals.
-  - Immutable `AuditEvent` ledger (`ON DELETE RESTRICT` on organization, database trigger `trg_audit_events_immutable` raises SQLSTATE `P0001` with message contract 'Audit records are immutable...'; application maps to `AUDIT_LOG_IMMUTABLE` only when both SQLSTATE and message contract match). Triggers protect against application logic bugs, but do not protect against database owners or superusers.
-- No application implementation, database migrations, dependencies, or cloud resources have been created. Zero Git commits created.
+- The project constitution is preserved in `AGENTS.md` and reconciled with owner-approved decisions DR-01 through DR-14 and 2026-11-27 clarifications.
+- Repository hygiene files (`.gitignore`, `LICENSE`, `SECURITY.md`) are present and untouched; `Report/` and `*.diff` excluded in `.gitignore`.
+- All Markdown files verified as valid pure-ASCII UTF-8 without BOM or mojibake strings on disk.
+- Owner-approved Appointment & Availability rules reconciled:
+  - Inclusive check-in window at both boundaries (`scheduledStartTime - 15 minutes <= NOW() <= scheduledStartTime + 15 minutes`, `APPOINTMENT_CHECKIN_GRACE_MINUTES = 15`); does not extend to `scheduledEndTime`. Pre-check-in forfeit (`POST /api/v1/appointments/:appointmentId/no-show`, permitted only when `NOW() > scheduledStartTime + 15 minutes`) accepts optional nullable `noShowReason`.
+  - Appointment captures `serviceDurationMinutesSnapshot`; same-provider/same-service rescheduling permitted while `BOOKED` (`POST /api/v1/appointments/:appointmentId/reschedule`).
+  - PostgreSQL GiST exclusion constraints `uq_appointments_provider_time_exclusion` and `uq_appointments_patient_time_exclusion` (`WHERE (status IN ('BOOKED', 'CHECKED_IN'))` -> `409 Conflict` `PROVIDER_APPOINTMENT_OVERLAP` / `PATIENT_APPOINTMENT_OVERLAP`).
+  - Recurring `ProviderAvailability` (`effectiveStartDate` mandatory, `effectiveEndDate` nullable, non-overlapping ranges) plus date-level `ProviderAvailabilityException` (`@@unique([providerId, locationId, exceptionDate])`; `type` enum `FULL_DAY_CLOSED` with zero child intervals, or `CUSTOM_HOURS` with one or more `ProviderAvailabilityExceptionInterval` child rows replacing recurring availability for that date; `reason` optional & staff-only, omitted from public slot queries). Creating, updating, or deleting availability or exceptions acquires `Provider FOR UPDATE`, checks active `BOOKED` and `CHECKED_IN` appointments against the proposed schedule, rejects conflicts with HTTP `409 Conflict` without silently altering appointments or existing `QueueSession` records.
+  - Provider onboarding links to a single `Location` (`Provider.locationId`, `ON DELETE RESTRICT`) and allows creating a new `User` or linking an existing verified `User`.
+- Skipped-token return window boundary standardized: recall allowed through `NOW() <= skippedAt + 30 minutes`; `NO_SHOW_UNRESPONSIVE` (`POST /api/v1/queue-tokens/:tokenId/no-show`) permitted only when `NOW() > skippedAt + 30 minutes` while session is `OPEN`; defaults to `UNSERVED_CLINIC_CLOSED` if session closes while `NOW() <= skippedAt + 30 minutes`.
+- Concurrency, API, and Security designs reconciled:
+  - Global lock acquisition hierarchy: `Organization -> Provider -> OrganizationMembership -> QueueSession -> Appointment -> QueueToken` (`ORDER BY id ASC` within an entity). Default isolation `READ COMMITTED` with explicit row locks rather than blanket `Serializable`.
+  - `Provider FOR UPDATE` coordinates deactivation, rejecting deactivation if any `SCHEDULED`/`OPEN`/`PAUSED` session, any unresolved `CHECKED_IN` appointment, any future `BOOKED` appointment, or any `BOOKED` appointment within its inclusive check-in window (including 15-minute grace) exists; appointments must be resolved via authorized workflows rather than silently cancelled/moved. Serializes against `Provider FOR SHARE` booking, rescheduling, and session creation.
+  - `Start Service` acquires `QueueSession FOR SHARE -> QueueToken FOR UPDATE` (mutual exclusion with `Pause` and `Session Closure` in strict hierarchy order) and requires `NOW() < calledAt + 5 minutes` (`CALLED_RESPONSE_WINDOW_EXPIRED`).
+  - `QueueToken No-Show` (`POST /api/v1/queue-tokens/:tokenId/no-show`, `SKIPPED -> CANCELLED` when `NOW() > skippedAt + 30 minutes`) acquires `QueueSession FOR SHARE -> Appointment FOR UPDATE (if linked) -> QueueToken FOR UPDATE` and holds `QueueSession FOR SHARE` until commit so concurrent `Pause` or `Session Closure` cannot change session state mid-operation.
+  - `Pause` (DR-12) acquires `QueueSession FOR UPDATE`: permitted while `IN_SERVICE` (ongoing consultation finishes while `PAUSED`) and rejected only when any token is `CALLED` (`409 Conflict`, `CALLED_TOKEN_PENDING`).
+  - Check-in (`QueueSession FOR UPDATE -> Appointment FOR UPDATE`) and Walk-in (`QueueSession FOR UPDATE`, `POST /api/v1/queue-sessions/:sessionId/walk-ins`) allocate sequential integer `QueueToken.tokenNumber` from `QueueSession.tokenCounter` (rolled back on transaction abort; committed numbers never reused; derived display prefixes `A-${tokenNumber}` / `W-${tokenNumber}`). QueueTokens capture `serviceNameSnapshot`, `serviceDurationMinutesSnapshot`, optional `patientUserId` (`patient_user_id`), and `@unique(map: "uq_queue_tokens_appointment_id")` (`APPOINTMENT_ALREADY_HAS_QUEUE_TOKEN`).
+  - Dynamic wait-time estimation uses `serviceDurationMinutesSnapshot` and tie-breakers `createdAt ASC, id ASC`.
+  - Reinstatement permitted at most twice (`reinstatementCount < 2`) while `OPEN`, restricted to `ORG_ADMIN` or assigned `PROVIDER`, and eligible strictly for `PATIENT_DEPARTED` (`ACCIDENTAL_CANCELLATION` removed).
+  - Session closure sets `closedAt` and blocks while `IN_SERVICE` (`409` `ACTIVE_CONSULTATION_IN_PROGRESS`); first `SCHEDULED -> OPEN` sets `openedAt`; `VOIDED` allowed strictly when `tokenCounter === 0` (`ORG_ADMIN` only); `uq_provider_session_time_exclusion` (`PROVIDER_QUEUE_SESSION_OVERLAP`) enforces non-overlap, with `overrideReason` required when outside effective weekly availability and applicable date exceptions.
+  - Guest walk-ins track via `GET /api/v1/public/queue-tracking` (`X-Queue-Tracking-Token`, Prisma `trackingTokenHash` mapped to PostgreSQL `guest_tracking_secret_hash`); registered patients track via `GET /api/v1/queue-tokens/:tokenId/tracking`.
+  - ADR-004 Option 1 includes `SameSite=Lax`, synchronizer `X-CSRF-Token` + `csrfTokenHash`, `POST /api/v1/auth/csrf/bootstrap`, atomic `RefreshToken FOR UPDATE` rotation + reuse family revocation (invalid CSRF rejects with `403` without revoking families), cookie-only `/logout`, 15-min `PasswordResetToken` revoking all active user refresh families on password reset, and Phase 1 rate limiting.
+  - Standard error envelope `{ "error": { "code", "message" } }` (not RFC 7807) with Prisma/driver-adapter SQLSTATE unwrapping.
+  - 3-role PostgreSQL privilege separation (`queueless_migrator` vs non-owner `queueless_app` runtime role + shadow DB), `AuditEvent` `ON DELETE RESTRICT` on `organization_id` and `actor_user_id`, trigger `trg_audit_events_immutable`, and `ORG_ADMIN`-only `GET /api/v1/organizations/:organizationId/audit-events`.
+- No application source code, Prisma schemas, database migrations, dependencies, or cloud resources have been created.
+
+## Explicitly Open Design Items (Pending Owner Confirmation)
+
+1. Exact linked `Appointment` status synchronization when a `QueueToken` transitions `IN_SERVICE -> COMPLETED`.
+2. Exact linked `Appointment` status synchronization when `QueueSession` closure resolves a token to `UNSERVED_CLINIC_CLOSED` or `NO_SHOW_UNRESPONSIVE`.
 
 ## Decisions & Phase Status
 
-- Phase 0: Formally reviewed, approved, and complete on 2026-11-04.
-- ADR-004: Accepted on 2026-11-04 with Option 1 selected (In-Memory Access Token + HttpOnly Refresh Cookie). Documented server-side Origin allowlist validation, SameSite defense in depth, and anti-CSRF protections on both refresh and logout endpoints accepted.
-- Phase 1: Not started.
-- Phase 1 implementation: Awaiting explicit project-owner authorization before any application code, package manifests, database schemas, migrations, or infrastructure are created.
-- Verification of exact driver/adapter SQLSTATE extraction for Prisma transaction retries will be confirmed during Phase 1 database client setup.
+- Phase 0 baseline: Approved on 2026-11-04; DR-01 through DR-14 and reconciliation clarifications applied to documentation on 2026-11-27.
+- ADR-004: Accepted on 2026-11-04 with Option 1 selected and updated for CSRF bootstrap, atomic rotation, and password-reset family revocation.
+- Phase 1: Not started; awaiting explicit project-owner authorization and resolution of the two open Appointment synchronization items.
+- Verification of exact Prisma/pg driver error object properties for SQLSTATE extraction will be confirmed during Phase 1 database client setup.
 
 ## Current task
 
-Record Phase 0 approval and ADR-004 owner decision; maintain clean Phase 0 documentation state.
+Complete Phase 0 documentation-only reconciliation across ADRs, domain model, API conventions, architecture specs, constitution, and trackers without modifying code or creating commits.
 
 ## Next step
 
-Await explicit project-owner authorization to begin Phase 1 implementation.
+Owner reviews reconciled Phase 0 documentation and resolves the two open Appointment synchronization items before authorizing Phase 1 implementation.

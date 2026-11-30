@@ -450,7 +450,7 @@ apps/web/src/
 
 |   |-- services/
 
-|   |-- notifications/
+|   |-- notifications/   # Phase 6
 
 |   \-- dashboard/
 
@@ -543,7 +543,9 @@ apps/api/src/
 
 |   |-- queue/
 
-|   \-- notifications/
+|   |-- audit/
+
+|   \-- notifications/   # Phase 6
 
 |
 
@@ -627,13 +629,21 @@ Core entities:
 
 - ProviderAvailability
 
+- ProviderAvailabilityException
+
+- ProviderAvailabilityExceptionInterval
+
 - Appointment
 
 - QueueSession
 
 - QueueToken
 
-- Notification
+- RefreshToken
+
+- PasswordResetToken
+
+- Notification (Phase 6)
 
 - AuditEvent
 
@@ -838,7 +848,7 @@ Forgot-password email infrastructure is deferred until the notification phase.
 Phase 1 may use a development-only email/log mechanism.
 
 
-Follow the accepted ADR-004 decision (Option 1: In-Memory Access Token + HttpOnly Refresh Cookie) and its security controls: short-lived in-memory access tokens (15 minutes), database-backed rotating refresh tokens (7 days) in HttpOnly cookies with Path=/api/v1/auth, server-side Origin/Referer allowlist validation, SameSite defense in depth, and anti-CSRF token verification on cookie-authenticated refresh and logout endpoints.
+Follow the accepted ADR-004 decision (Option 1: In-Memory Access Token + HttpOnly Refresh Cookie) and its security controls: short-lived in-memory access tokens (15 minutes), database-backed single-use rotating refresh tokens (7 days) in HttpOnly, SameSite=Lax cookies with Path=/api/v1/auth (Secure enforced in non-local/production environments), server-side Origin/Referer allowlist validation, synchronizer-token CSRF verification (X-CSRF-Token against csrfTokenHash; POST /api/v1/auth/csrf/bootstrap), atomic RefreshToken FOR UPDATE rotation with family revocation on reuse detection (invalid CSRF rejects with 403 without revoking families), cookie-only POST /api/v1/auth/logout, 15-minute single-use PasswordResetToken invalidating prior reset tokens on issuance and revoking all active refresh-token families for the user upon password reset, BroadcastChannel + Web Locks cross-tab coordination without localStorage/sessionStorage persistence, and baseline Phase 1 rate limiting (429 RATE_LIMIT_EXCEEDED).
 
 
 ---
@@ -873,13 +883,16 @@ Follow-up = 15 minutes
 Specialist Consultation = 45 minutes
 
 
-A provider cannot have overlapping appointments.
+A provider cannot have overlapping active appointments (uq_appointments_provider_time_exclusion WHERE status IN ('BOOKED', 'CHECKED_IN')).
 
 
-A patient cannot have overlapping appointments.
+A patient cannot have overlapping active appointments (uq_appointments_patient_time_exclusion WHERE status IN ('BOOKED', 'CHECKED_IN')).
 
 
 A patient may hold multiple future appointments if they do not overlap.
+
+
+Each appointment captures serviceDurationMinutesSnapshot at booking time. Rescheduling (POST /api/v1/appointments/:appointmentId/reschedule) is allowed while BOOKED for the same provider and same service only.
 
 
 Appointment states:
@@ -896,10 +909,13 @@ Appointment states:
 - COMPLETED
 
 
-Appointment check-in window opens at scheduledStartTime - 15 minutes and closes at scheduledStartTime + 15 minutes (APPOINTMENT_CHECKIN_GRACE_MINUTES = 15). If a patient has not checked in by this deadline, the appointment may transition to NO_SHOW. The check-in window does not extend to scheduledEndTime.
+Appointment check-in window is inclusive at both boundaries: scheduledStartTime - 15 minutes <= NOW() <= scheduledStartTime + 15 minutes (APPOINTMENT_CHECKIN_GRACE_MINUTES = 15). Only after the upper boundary (NOW() > scheduledStartTime + 15 minutes) may an unchecked-in BOOKED appointment transition to NO_SHOW (POST /api/v1/appointments/:appointmentId/no-show) with optional nullable noShowReason (appointment-specific only). The check-in window does not extend to scheduledEndTime.
 
 
-If an active consultation is aborted mid-service, the appointment transitions from CHECKED_IN to CANCELLED with reason CONSULTATION_ABORTED.
+If an active consultation is aborted mid-service (POST /api/v1/queue-tokens/:tokenId/abort-consultation), the appointment transitions from CHECKED_IN to CANCELLED with reason CONSULTATION_ABORTED.
+
+
+Open design items pending owner confirmation: exact linked Appointment synchronization behavior on (1) QueueToken -> COMPLETED and (2) QueueSession closure resolution (UNSERVED_CLINIC_CLOSED / NO_SHOW_UNRESPONSIVE).
 
 
 Do not add unnecessary appointment states.
@@ -930,10 +946,10 @@ Provider B:
 Monday-Saturday, 10:00-18:00
 
 
-Model basic recurring weekly availability.
+Model recurring weekly availability via ProviderAvailability with mandatory effectiveStartDate, nullable effectiveEndDate, and non-overlapping effective ranges per provider/day.
 
 
-Do not implement complex holiday/leave/exception scheduling in Phase 1.
+Also model Phase 1 date-level availability overrides via ProviderAvailabilityException (@@unique([providerId, locationId, exceptionDate]); type = FULL_DAY_CLOSED with zero child intervals, or type = CUSTOM_HOURS with one or more ProviderAvailabilityExceptionInterval child rows replacing recurring availability for that date) with optional nullable staff-only reason excluded from public available-slot responses. Mutating ProviderAvailability or ProviderAvailabilityException (create, update, or delete) acquires Provider FOR UPDATE, checks active BOOKED and CHECKED_IN appointments against the proposed schedule, rejects conflicting mutations with HTTP 409 (affected appointments must be explicitly resolved via authorized cancellation or rescheduling first), never silently cancels, moves, reassigns, or invalidates existing appointments, and never silently modifies existing QueueSession records.
 
 
 ---
@@ -974,7 +990,7 @@ Do not create a one-provider-per-service limitation.
 A QueueSession represents a provider's queue session at a specific location for a designated operational window [startTime, endTime) on a calendar date.
 
 
-Phase 1 queue is provider-specific. A provider's queue session serves all services that the provider offers at that location. Each QueueToken snapshots the service's duration at token creation (durationMinutesSnapshot).
+Phase 1 queue is provider-specific. A provider's queue session serves all services that the provider offers at that location, tracks openedAt (set on first transition to OPEN), closedAt, nullable assignedRoom, atomic tokenCounter (shared by appointment and walk-in tokens, persisted as integer QueueToken.tokenNumber, rolled back on transaction abort, committed numbers never reused, with A-${tokenNumber} / W-${tokenNumber} derived for display), and nullable overrideReason (mandatory when scheduled outside effective recurring availability and applicable date exceptions; not required when within valid availability). Each QueueToken snapshots the service's name and duration at token creation (serviceNameSnapshot and serviceDurationMinutesSnapshot).
 
 
 Example:
@@ -1047,7 +1063,7 @@ Queue ordering uses a hybrid FIFO policy:
 
 2. Among priority tokens, oldest recalled_at first (recalled_at ASC NULLS LAST).
 
-3. Ordinary waiting tokens follow chronological arrival via queue_order_time ASC.
+3. Ordinary waiting tokens follow chronological arrival via queue_order_time ASC, with deterministic tie-breakers created_at ASC, id ASC.
 
 
 When a token is called, its priority is immediately consumed (priority_next = FALSE).
@@ -1062,7 +1078,7 @@ When an eligible cancelled token is reinstated by staff, its queue_order_time is
 # 20. Check-in
 
 
-Appointment patients may check in starting 15 minutes before their scheduled start time up to 15 minutes after (scheduledStartTime - 15 minutes to scheduledStartTime + 15 minutes). If a patient has not checked in by this deadline, the appointment transitions to NO_SHOW. The check-in window does not extend to scheduledEndTime.
+Appointment check-in window is inclusive at both boundaries: scheduledStartTime - 15 minutes <= NOW() <= scheduledStartTime + 15 minutes (APPOINTMENT_CHECKIN_GRACE_MINUTES = 15). Only after the upper boundary (NOW() > scheduledStartTime + 15 minutes) may an unchecked-in BOOKED appointment transition to NO_SHOW. The check-in window does not extend to scheduledEndTime.
 
 
 Phase 1 should keep the check-in rules simple.
@@ -1105,7 +1121,7 @@ SCHEDULED -> VOIDED
 OPEN is the active operational state in which check-ins and patient calls take place.
 
 
-Provider can pause an open queue.
+ORG_ADMIN or the assigned PROVIDER can pause an open queue (DR-12). Pause is permitted while a token is IN_SERVICE (ongoing consultations may finish while the session remains PAUSED) and is rejected only when a token is CALLED (409 Conflict, CALLED_TOKEN_PENDING). Session closure remains blocked if any token is IN_SERVICE (409 Conflict, ACTIVE_CONSULTATION_IN_PROGRESS).
 
 
 When paused:
@@ -1113,12 +1129,16 @@ When paused:
 
 - existing tokens remain
 
-- provider cannot call the next patient
+- calling next, check-ins, and walk-ins are suspended
+
+- ongoing IN_SERVICE consultations may continue and complete
 
 - patients see that the queue is temporarily paused
 
+- resuming PAUSED -> OPEN preserves the original openedAt timestamp
 
-A session may be VOIDED only while in SCHEDULED status, only if zero tokens were ever created or served, and only by an ORG_ADMIN. VOIDED and CLOSED are terminal.
+
+A session may be VOIDED only while in SCHEDULED status, only if tokenCounter = 0 (zero tokens ever created or served), and only by an ORG_ADMIN. VOIDED and CLOSED (sets closedAt) are terminal.
 
 
 ---
@@ -1158,13 +1178,13 @@ WAITING
 Timing and grace period rules:
 
 
-- CALLED patient response window: 5 minutes (CALLED_RESPONSE_WINDOW_MINUTES = 5). Provider must wait the full 5 minutes before marking a patient SKIPPED. Cannot be marked no-show before this window expires.
+- CALLED patient response window: 5 minutes (CALLED_RESPONSE_WINDOW_MINUTES = 5). Assigned PROVIDER may call Start Service only while NOW() < calledAt + 5 minutes (CALLED_RESPONSE_WINDOW_EXPIRED thereafter) and must wait until NOW() >= calledAt + 5 minutes before marking a patient SKIPPED. Cannot be marked no-show before this window expires.
 
-- SKIPPED patient return window: 30 minutes (SKIPPED_RETURN_WINDOW_MINUTES = 30). Provider may execute a one-time priority recall (recallCount <= 1) through NOW() <= skippedAt + 30 minutes while the session is OPEN. Transition to NO_SHOW_UNRESPONSIVE is permitted only when NOW() > skippedAt + 30 minutes. If the session closes while NOW() <= skippedAt + 30 minutes, the token defaults to UNSERVED_CLINIC_CLOSED.
+- SKIPPED patient return window: 30 minutes (SKIPPED_RETURN_WINDOW_MINUTES = 30). ORG_ADMIN or assigned PROVIDER may execute a one-time priority recall (recallCount < 1) through NOW() <= skippedAt + 30 minutes while the session is OPEN. Transition to CANCELLED (NO_SHOW_UNRESPONSIVE) via POST /api/v1/queue-tokens/:tokenId/no-show is permitted only when NOW() > skippedAt + 30 minutes while OPEN (or on closure when expired). If the session closes while NOW() <= skippedAt + 30 minutes, the token defaults to UNSERVED_CLINIC_CLOSED.
 
 - WAITING tokens are never automatically marked as no-show.
 
-- Reinstatement: Permitted at most twice per token (reinstatementCount <= 2) by authorized staff while the session is OPEN. Eligible for ACCIDENTAL_CANCELLATION and PATIENT_DEPARTED. NO_SHOW_UNRESPONSIVE is permanently ineligible for reinstatement. Reinstated tokens rejoin at the end of the ordinary queue.
+- Reinstatement: Permitted with pre-increment guard reinstatementCount < 2 (maximum resulting count of 2 reinstatements per token) by ORG_ADMIN or assigned PROVIDER while the same QueueSession is OPEN. Eligible strictly for PATIENT_DEPARTED (ACCIDENTAL_CANCELLATION is removed and not a valid reason). NO_SHOW_UNRESPONSIVE, CONSULTATION_ABORTED, and UNSERVED_CLINIC_CLOSED are permanently ineligible. Reinstated tokens rejoin at the end of the ordinary queue.
 
 
 Alternative transitions must be explicitly validated.
@@ -1210,18 +1230,18 @@ Do not collapse Appointment and QueueToken into one entity.
 # 24. Queue Wait Estimate
 
 
-Wait time is calculated dynamically per-token using each token's service duration snapshot (durationMinutesSnapshot) to support mixed-service queues:
+Wait time is calculated dynamically per-token using each token's service duration snapshot (serviceDurationMinutesSnapshot) to support mixed-service queues:
 
 
-Estimated Wait = Remaining Active Estimate + Sum of durationMinutesSnapshot for all WAITING tokens ahead
+Estimated Wait = Remaining Active Estimate + Sum of serviceDurationMinutesSnapshot for all WAITING tokens ahead
 
 
-Tokens ahead include priority recalled tokens (priority_next = TRUE, recalled_at ASC NULLS LAST) followed by ordinary waiting tokens (queue_order_time ASC).
+Tokens ahead include priority recalled tokens (priority_next = TRUE, recalled_at ASC NULLS LAST) followed by ordinary waiting tokens (queue_order_time ASC, created_at ASC, id ASC).
 
 
 Active consultation remaining estimate:
-- For IN_SERVICE, elapsed consultation time starts at serviceStartedAt: MAX(0, activeToken.durationMinutesSnapshot - elapsedMinutesSinceStart). If a consultation exceeds its scheduled duration, remaining time evaluates to 0 minutes, acknowledging the approximation limitation that in-progress consultations cannot be predicted with certainty.
-- For CALLED, the consultation may not have started yet (patient is responding or walking in). Elapsed time since calledAt is not subtracted as though consultation had begun. The estimate is less certain while a token is CALLED (evaluating to the full durationMinutesSnapshot) and may be recalculated when service starts.
+- For IN_SERVICE, elapsed consultation time starts at serviceStartedAt: MAX(0, activeToken.serviceDurationMinutesSnapshot - elapsedMinutesSinceStart). If a consultation exceeds its scheduled duration, remaining time evaluates to 0 minutes, acknowledging the approximation limitation that in-progress consultations cannot be predicted with certainty.
+- For CALLED, the consultation may not have started yet (patient is responding or walking in). Elapsed time since calledAt is not subtracted as though consultation had begun. The estimate is less certain while a token is CALLED (evaluating to the full serviceDurationMinutesSnapshot) and may be recalculated when service starts.
 
 
 The result must be presented as an estimate, not a guaranteed appointment time.
@@ -1251,15 +1271,15 @@ Do not implement complex cancellation policies in Phase 1.
 # 26. Provider Account Creation
 
 
-Organization admin creates provider accounts.
+Organization admin creates or links provider accounts within their organization via POST /api/v1/organizations/:id/providers, assigning each Provider to a single Location (Provider.locationId, ON DELETE RESTRICT).
 
 
-The operation conceptually creates:
+The operation atomically establishes:
 
 
-- User
+- User (creates a new User OR links an existing verified User by email without duplicating user identity)
 
-- Provider profile
+- Provider profile (one profile per user per organization, rejecting duplicates with 409)
 
 - OrganizationMembership
 
@@ -1268,6 +1288,9 @@ with:
 
 
 role = PROVIDER
+
+
+Also see Phase 1 ORG_ADMIN read-only audit access: GET /api/v1/organizations/:organizationId/audit-events (strictly scoped to the admin's organization).
 
 
 Real email invitations are deferred.
@@ -1352,19 +1375,21 @@ Examples:
 
 - unique email
 
-- foreign keys with restrictive deletion (do not cascade-delete appointments, sessions, or audit history)
+- foreign keys with restrictive deletion (do not cascade-delete appointments, sessions, provider location references via Provider.location_id ON DELETE RESTRICT, or audit history via organization_id and actor_user_id ON DELETE RESTRICT)
 
 - composite foreign key anchoring Provider to OrganizationMembership with role = 'PROVIDER'
 
-- strict 1:1 database constraint between appointment and token (@@unique([appointmentId]))
+- strict 1:1 database constraint between appointment and token (@unique(map: "uq_queue_tokens_appointment_id")) and sequential per-session token numbering (@@unique([queueSessionId, tokenNumber]))
 
-- single active call per session partial unique index (status IN ('CALLED', 'IN_SERVICE'))
+- PostgreSQL GiST exclusion constraints on Appointment preventing overlapping active appointments (WHERE status IN ('BOOKED', 'CHECKED_IN')): uq_appointments_provider_time_exclusion and uq_appointments_patient_time_exclusion
 
-- PostgreSQL GiST exclusion constraint on QueueSession preventing provider shift overlap WHERE (status != 'VOIDED')
+- single active call per session partial unique index (single_active_call_per_session WHERE status IN ('CALLED', 'IN_SERVICE'))
+
+- PostgreSQL GiST exclusion constraint uq_provider_session_time_exclusion on QueueSession preventing provider shift overlap WHERE (status != 'VOIDED')
 
 - check constraint requiring QueueSession startTime < endTime
 
-- immutable AuditEvent ledger with ON DELETE RESTRICT on organization_id and a PostgreSQL trigger (trg_audit_events_immutable) rejecting UPDATE and DELETE via exception with stable message 'Audit records are immutable and cannot be modified or deleted' (SQLSTATE P0001). Application maps to AUDIT_LOG_IMMUTABLE only when both SQLSTATE P0001 and this message contract match, avoiding false-positive mapping of generic P0001 errors. Database triggers protect against application logic bugs and operational errors, but do not protect against database superusers or database owners (who can bypass triggers via session_replication_role or table alteration).
+- immutable AuditEvent ledger with ON DELETE RESTRICT on both organization_id and actor_user_id, 3-role PostgreSQL separation (queueless_migrator table owner vs non-owner/non-superuser runtime role queueless_app without UPDATE/DELETE/TRUNCATE on audit_events), and a PostgreSQL trigger (trg_audit_events_immutable) rejecting UPDATE and DELETE via exception with stable message 'Audit records are immutable and cannot be modified or deleted' (SQLSTATE P0001). Application maps to AUDIT_LOG_IMMUTABLE only when both SQLSTATE P0001 and this message contract match, avoiding false-positive mapping of generic P0001 errors. Database triggers and runtime least-privilege protect against application logic bugs and runtime tampering, though not against database superusers or queueless_migrator table owners.
 
 
 Do not rely solely on frontend validation.
@@ -1399,32 +1424,40 @@ The system must prevent:
 Coordination and locking rules:
 
 
-- Provider row acts as the canonical coordination lock: deactivation acquires FOR UPDATE; appointment booking and session creation acquire FOR SHARE.
+- Default transaction isolation level is READ COMMITTED paired with explicit PostgreSQL row locks (FOR UPDATE / FOR SHARE) and GiST/unique constraints rather than blanket Serializable isolation.
+
+- Provider row acts as the canonical coordination lock: deactivation and availability/exception mutations acquire FOR UPDATE (deactivation rejects any SCHEDULED/OPEN/PAUSED QueueSession, any unresolved CHECKED_IN appointment even without a session or past scheduled end time, any future BOOKED appointment, and any BOOKED appointment within its inclusive check-in window including 15-minute grace; appointments must be explicitly resolved via authorized workflows rather than silently cancelled/reassigned); appointment booking, rescheduling, and session creation acquire FOR SHARE.
 
 - Global lock acquisition hierarchy: Organization -> Provider -> OrganizationMembership -> QueueSession -> Appointment -> QueueToken. When multiple rows of the same entity are locked, always acquire in deterministic primary-key order (ORDER BY id ASC).
 
-- Multi-table transaction lock consistency: The analyzed queue lifecycle paths follow their documented lock acquisition order and deterministic primary-key ordering, subject to the stated transaction assumptions. This is not a proof of application-wide deadlock freedom. Operations that do not lock QueueSession (Start Service, Skip Patient, Complete Service, Cancellation) operate on an active called/in-service slot protected by unique constraints, or affect only single token/appointment sub-trees without inverting lock order with closure or reinstatement. While Start Service can race with Session Closure between closure's pre-lock check and token lock acquisition, both race orderings are deterministically resolved: (A) If Start Service obtains the QueueToken lock first, verifies token is CALLED and session is OPEN, and transitions to IN_SERVICE, Session Closure's mandatory post-lock revalidation detects IN_SERVICE and aborts immediately with HTTP 409 ACTIVE_CONSULTATION_IN_PROGRESS; (B) If Session Closure obtains the QueueToken lock first, resolves the token, and closes the session, Start Service subsequently obtains the token lock, revalidates under lock, detects token.status != 'CALLED' and session is CLOSED, and rejects the transition with HTTP 409 QUEUE_SESSION_CLOSED (or TOKEN_NOT_CALLED). A shared QueueSession lock is unnecessary because dual post-lock revalidations on QueueToken and parent session status guarantee mutual exclusion without adding session-level lock contention.
+- Multi-table transaction lock consistency & Start Service / No-Show mutual exclusion: The analyzed queue and booking lifecycle paths follow their documented lock acquisition hierarchy and deterministic primary-key ordering, subject to the stated transaction assumptions. This is not a proof of application-wide deadlock freedom. Check-in and walk-in token creation acquire QueueSession FOR UPDATE first (incrementing tokenCounter to allocate sequential integer QueueToken.tokenNumber, rolling back on failed transactions, never reusing committed numbers, and deriving A-${tokenNumber} / W-${tokenNumber} display values; check-in then locks Appointment FOR UPDATE) strictly conforming to QueueSession -> Appointment. Start Service acquires QueueSession FOR SHARE -> QueueToken FOR UPDATE, providing mutual exclusion against Pause and Session Closure (both acquire QueueSession FOR UPDATE) in strict hierarchy order without lock-order inversion, and enforces QueueSession.status === 'OPEN', token.status === 'CALLED', and NOW() < calledAt + 5 minutes (CALLED_RESPONSE_WINDOW_EXPIRED). QueueToken No-Show (POST /api/v1/queue-tokens/:tokenId/no-show) likewise acquires QueueSession FOR SHARE -> Appointment FOR UPDATE (if linked) -> QueueToken FOR UPDATE, holding QueueSession FOR SHARE until commit so concurrent Pause or Session Closure cannot change session state mid-operation, and revalidates QueueSession.status === 'OPEN', token.status === 'SKIPPED', and NOW() > skippedAt + 30 minutes under lock.
 
-- QueueSession row-level lock (FOR UPDATE) serializes Call Next, Session Closure, and Token Reinstatement.
+- Pause/Resume serialization (DR-12): Pause acquires QueueSession FOR UPDATE and is permitted while a token is IN_SERVICE (ongoing consultations finish while PAUSED), rejecting with 409 Conflict (CALLED_TOKEN_PENDING) only if any token is CALLED. If Start Service obtains QueueSession FOR SHARE first and transitions CALLED -> IN_SERVICE, a waiting Pause succeeds into PAUSED while a waiting Close rejects (409 ACTIVE_CONSULTATION_IN_PROGRESS); if Pause obtains QueueSession FOR UPDATE first, a waiting Start Service rejects because the session is PAUSED.
 
-- Reinstatement and session-closure serialization: Both operations follow the global lock hierarchy Organization -> Provider -> OrganizationMembership -> QueueSession -> Appointment -> QueueToken. Reinstatement acquires QueueSession FOR UPDATE, re-verifies session status is OPEN, acquires Appointment FOR UPDATE (if linked), and then acquires QueueToken FOR UPDATE. Session closure is authorized by an eligible staff/provider actor and executes in strict lock order: acquires QueueSession FOR UPDATE, verifies status is OPEN or PAUSED and no token is IN_SERVICE, identifies affected records without prematurely acquiring token locks, acquires locks on linked Appointment rows in deterministic primary-key order (ORDER BY id ASC FOR UPDATE), acquires locks on affected QueueToken rows in deterministic primary-key order (ORDER BY id ASC FOR UPDATE), revalidates states under lock (specifically, if ANY affected token has transitioned to IN_SERVICE concurrently, the entire transaction aborts immediately with HTTP 409 and error code ACTIVE_CONSULTATION_IN_PROGRESS, making zero updates, because Start Service locks QueueToken without locking QueueSession and can race with closure), deterministically resolves tokens according to the closure matrix (WAITING to UNSERVED_CLINIC_CLOSED; expired CALLED/SKIPPED to NO_SHOW_UNRESPONSIVE; unexpired to UNSERVED_CLINIC_CLOSED; updating linked appointments atomically to NO_SHOW or CANCELLED; resolving walk-ins standalone and revoking guest secrets), sets QueueSession.status = 'CLOSED', and commits atomically in a single transaction.
+- QueueSession row-level lock (FOR UPDATE) serializes Check-In, Walk-In, Call Next, Pause/Resume, Session Closure, and Token Reinstatement.
 
-- Call-next execution protocol: The application first locks the QueueSession row with FOR UPDATE, verifies no active CALLED or IN_SERVICE token exists, and then selects the next eligible token:
+- Reinstatement and session-closure serialization: Both operations follow the global lock hierarchy Organization -> Provider -> OrganizationMembership -> QueueSession -> Appointment -> QueueToken. Reinstatement (ORG_ADMIN or assigned PROVIDER, PATIENT_DEPARTED only) acquires QueueSession FOR UPDATE, re-verifies session status is OPEN, acquires Appointment FOR UPDATE (if linked), and then acquires QueueToken FOR UPDATE. Session closure (ORG_ADMIN or assigned PROVIDER) acquires QueueSession FOR UPDATE, verifies status is OPEN or PAUSED and no token is IN_SERVICE (409 ACTIVE_CONSULTATION_IN_PROGRESS), identifies affected records without prematurely acquiring token locks, acquires locks on linked Appointment rows in deterministic primary-key order (ORDER BY id ASC FOR UPDATE), acquires locks on affected QueueToken rows in deterministic primary-key order (ORDER BY id ASC FOR UPDATE), revalidates states under lock, deterministically resolves all QueueToken rows (WAITING to UNSERVED_CLINIC_CLOSED; expired CALLED/SKIPPED to NO_SHOW_UNRESPONSIVE; unexpired to UNSERVED_CLINIC_CLOSED; resolving walk-ins standalone and invalidating guest secrets), sets QueueSession.status = 'CLOSED' and closedAt = NOW(), and commits atomically. Note: Exact linked Appointment status synchronization on QueueToken -> COMPLETED and on QueueSession closure resolution (UNSERVED_CLINIC_CLOSED / NO_SHOW_UNRESPONSIVE) remains explicitly open pending owner approval.
+
+- Call-next execution protocol: The application first locks the QueueSession row with FOR UPDATE, verifies status is OPEN and no active CALLED or IN_SERVICE token exists, and then selects the next eligible token:
 ```sql
-SELECT id, token_number, priority_next, recalled_at, queue_order_time
+SELECT id, token_number, priority_next, recalled_at, queue_order_time, created_at
 FROM queue_tokens
 WHERE queue_session_id = :sessionId
   AND status = 'WAITING'
 ORDER BY
   priority_next DESC,
   recalled_at ASC NULLS LAST,
-  queue_order_time ASC
+  queue_order_time ASC,
+  created_at ASC,
+  id ASC
 LIMIT 1
 FOR UPDATE SKIP LOCKED;
 ```
-SKIP LOCKED skips rows that are locked by other concurrent transactions, preventing lock wait contention or deadlocks if another transaction concurrently holds a token lock. It does not affect ordinary non-locking inspection queries. QueueSession FOR UPDATE serves as the primary call-next serializer, and the partial unique index (status IN ('CALLED', 'IN_SERVICE')) guarantees the single active call invariant at the engine level as defense in depth.
+SKIP LOCKED skips rows that are locked by other concurrent transactions, preventing lock wait contention or deadlocks if another transaction concurrently holds a token lock. It does not affect ordinary non-locking inspection queries. QueueSession FOR UPDATE serves as the primary call-next serializer, and the partial unique index single_active_call_per_session (status IN ('CALLED', 'IN_SERVICE')) guarantees the single active call invariant at the engine level as defense in depth.
 
-- Bounded retry wrapper (up to 4 total attempts = 1 initial + 3 retries) with exponential backoff and jitter for retryable concurrency errors (SQLSTATE 40001, 40P01, and Prisma P2034). Retried transaction blocks must remain completely pure of external side effects.
+- Refresh token rotation concurrency: Runs under READ COMMITTED with SELECT ... FOR UPDATE on refresh_tokens after CSRF verification (invalid CSRF rejects with 403 without revoking the family), atomically rotating tokens and revoking the full family_id on reuse detection.
+
+- Bounded retry wrapper (up to 4 total attempts = 1 initial + 3 retries) with exponential backoff and jitter for retryable concurrency errors (SQLSTATE 40001, 40P01, and Prisma P2034) extracted after unwrapping Prisma / driver-adapter errors. Retried transaction blocks must remain completely pure of external side effects.
 
 
 Do not build a generic transaction framework unless required.
@@ -1488,7 +1521,7 @@ Standardize:
 - business-rule errors
 
 
-Example error shape:
+Use standard error envelope (not RFC 7807 ProblemDetails):
 
 
 {
@@ -1502,6 +1535,9 @@ Example error shape:
   }
 
 }
+
+
+Standardize core Phase 1 tracking and queue-token routes: POST /api/v1/queue-sessions/:sessionId/walk-ins, GET /api/v1/queue-tokens/:tokenId/tracking (registered patient), GET /api/v1/public/queue-tracking (guest header auth via X-Queue-Tracking-Token), POST /api/v1/queue-tokens/:tokenId/no-show, and POST /api/v1/queue-tokens/:tokenId/abort-consultation.
 
 
 Use OpenAPI/Swagger as the API contract/documentation.
@@ -1528,7 +1564,7 @@ Do not introduce an elaborate search/query framework.
 # 34. Configuration
 
 
-Use environment variables.
+Use environment variables, distinguishing runtime DATABASE_URL (non-owner, non-superuser role queueless_app) from DATABASE_MIGRATION_URL (schema-owner role queueless_migrator, plus shadow database for local Prisma migrate dev).
 
 
 Provide:

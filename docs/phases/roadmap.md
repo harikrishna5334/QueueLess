@@ -5,20 +5,20 @@ Requirements analysis, domain modeling, entity relationship design (ERD), state 
 
 ## Phase 1 - Full-Stack Foundation
 React + Node.js/Express + PostgreSQL/Prisma modular monolith.
-- Core JWT authentication (registration, login, logout, password reset flow).
+- Core JWT authentication (registration, login, CSRF bootstrap, `RefreshToken` rotation/reuse detection, cookie-only logout, password reset flow revoking active refresh families).
 - Multi-organization structure with global patient identities and scoped staff memberships (`ORG_ADMIN`, `PROVIDER`).
-- Location, provider, and service catalog management with composite foreign keys.
-- Appointment booking, advance cancellation, check-in window enforcement (opens at `scheduledStartTime - 15 min`, closes at `scheduledStartTime + 15 min`; unserved forfeit to `NO_SHOW`; does not extend to `scheduledEndTime`).
-- Provider-specific live queue operations: walk-ins, check-ins, hybrid FIFO queue calling (`LIMIT 1 FOR UPDATE SKIP LOCKED`), skips, recalls, and completions.
+- Location, provider (`locationId` assignment; new or existing `User` onboarding), availability + date-level exception management, and service catalog management with composite foreign keys.
+- Appointment booking, same-provider/same-service rescheduling, advance cancellation, check-in window enforcement (inclusive `[scheduledStartTime - 15 min, scheduledStartTime + 15 min]`; pre-check-in forfeit to `NO_SHOW`; does not extend to `scheduledEndTime`), plus `uq_appointments_provider_time_exclusion` and `uq_appointments_patient_time_exclusion`.
+- Provider-specific live queue operations: walk-ins, check-ins, hybrid FIFO queue calling (`created_at ASC, id ASC` tie-breakers, `LIMIT 1 FOR UPDATE SKIP LOCKED`), `Start Service` (`QueueSession FOR SHARE -> QueueToken FOR UPDATE`, `< 5 min`), skips, recalls, completions, and `PATIENT_DEPARTED` reinstatements.
 - Single active call invariant (`status IN ('CALLED', 'IN_SERVICE')`) enforced via PostgreSQL partial unique index.
-- Provider overlap prevention via PostgreSQL `btree_gist` range exclusion (`WHERE (status != 'VOIDED')`).
-- Immutable `AuditEvent` ledger with PostgreSQL trigger protection (`P0001`).
+- Provider shift overlap prevention via PostgreSQL `btree_gist` range exclusion (`uq_provider_session_time_exclusion` `WHERE (status != 'VOIDED')`).
+- Immutable `AuditEvent` ledger with 3-role DB separation (`queueless_migrator` vs `queueless_app`), PostgreSQL trigger (`P0001`), and `ORG_ADMIN`-scoped read history.
 - No Redis, WebSockets, Kafka, Docker, or cloud infrastructure.
 
 ## Phase 2 - Production Quality and UX
 Validation, robust error handling, testing, security hardening, API documentation, and polished responsive UX.
 - Comprehensive input validation and sanitization using Zod.
-- Standardized RFC 7807 error envelopes and PostgreSQL SQLSTATE error mapping.
+- Standardized `{ "error": { "code", "message" } }` JSON error envelopes and unwrapped PostgreSQL / Prisma driver-adapter SQLSTATE error mapping.
 - Vitest and Supertest backend test suite covering business edge cases and concurrency locks.
 - React Testing Library component and flow tests.
 - Polished responsive user interfaces with loading, empty, and error states.

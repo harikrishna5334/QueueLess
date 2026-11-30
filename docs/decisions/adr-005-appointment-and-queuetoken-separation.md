@@ -25,11 +25,13 @@ Collapsing `Appointment` and `QueueToken` into a single entity (e.g., a unified 
 We model `Appointment` and `QueueToken` as separate aggregate roots with independent lifecycles, states, and business rules:
 
 1. **Independent Lifecycles:**
-   - `Appointment` state machine:
+   - `Appointment` state machine (where `COMPLETED` enum exists, while linked `Appointment` sync on `QueueToken -> COMPLETED` and on session closure remain open design items pending owner decision):
      ```
-     BOOKED --+--> CHECKED_IN --> COMPLETED
+     BOOKED --+--> CHECKED_IN --+--> (linked sync open items: COMPLETED / Session Closure TBD)
+              |                 +--> CANCELLED (e.g. PATIENT_DEPARTED, CONSULTATION_ABORTED)
+              |                 \--> NO_SHOW (open-session skipped > 30m)
               +--> CANCELLED
-              \--> NO_SHOW
+              \--> NO_SHOW (NOW() > scheduledStartTime + 15m)
      ```
    - `QueueToken` state machine:
      ```
@@ -39,26 +41,21 @@ We model `Appointment` and `QueueToken` as separate aggregate roots with indepen
      ```
 2. **1-to-(0..1) Association:**
    - An appointment yields at most one queue token upon physical check-in.
-   - Enforced by a database partial unique constraint:
-     ```sql
-     CREATE UNIQUE INDEX uq_queue_tokens_appointment_id 
-     ON queue_tokens (appointment_id) 
-     WHERE appointment_id IS NOT NULL;
-     ```
+   - Enforced using Prisma `@unique(map: "uq_queue_tokens_appointment_id")` on `QueueToken.appointmentId` (not a partial unique index; PostgreSQL permits multiple `NULL` walk-in rows under a unique constraint).
 3. **Walk-in and Guest Support:**
    - Walk-in tokens have `appointment_id = NULL`.
-   - Guest walk-ins (patients without an account) have `user_id = NULL` and are issued a cryptographically random 256-bit tracking secret whose SHA-256 hash is persisted in `guest_tracking_secret_hash`.
+   - Guest walk-ins (patients without an account) have `patient_user_id = NULL` (Prisma `patientUserId`) and are issued a cryptographically random 256-bit tracking secret whose SHA-256 hash is persisted via Prisma property `trackingTokenHash` mapped to PostgreSQL column `guest_tracking_secret_hash`.
 4. **Lifecycle Coordination:**
-   - The check-in window opens at `scheduledStartTime - 15 minutes` and closes at `scheduledStartTime + 15 minutes` (`APPOINTMENT_CHECKIN_GRACE_MINUTES = 15`). The check-in window does not extend to `scheduledEndTime`. An appointment that has not checked in by the deadline may transition to `NO_SHOW`.
+   - The check-in window is inclusive at both boundaries (`scheduledStartTime - 15 minutes <= NOW() <= scheduledStartTime + 15 minutes`, `APPOINTMENT_CHECKIN_GRACE_MINUTES = 15`) and never extends to `scheduledEndTime`. An appointment that has not checked in after the deadline (`NOW() > scheduledStartTime + 15 minutes`) may transition to `NO_SHOW` (staff-triggered in Phase 1).
    - Within this window, check-in creates a `QueueToken` (`status = WAITING`) and updates `Appointment.status = CHECKED_IN` within the same database transaction.
-   - When a `QueueToken` transitions to `COMPLETED`, if `appointment_id IS NOT NULL`, the associated `Appointment.status` is atomically updated to `COMPLETED`.
+   - **Open Design Items (Linked Appointment Synchronization):** Appointment status synchronization when a linked `QueueToken` transitions to `COMPLETED`, and when `QueueSession` closure resolves a linked token to `UNSERVED_CLINIC_CLOSED` or `NO_SHOW_UNRESPONSIVE`, remain explicitly open design items and must not be assumed settled before final owner specification.
    - **Cancellation Boundary Before vs. After Check-In**:
-     - Direct appointment cancellation (`POST /api/v1/appointments/:id/cancel`) is permitted strictly before check-in while `Appointment.status = 'BOOKED'`.
+     - Direct appointment cancellation (`POST /api/v1/appointments/:appointmentId/cancel`) is permitted strictly before check-in and before original scheduled start while `Appointment.status = 'BOOKED'` (default reason `ADVANCE_CANCELLATION`; `CANCELLED` is idempotent).
      - After check-in, the live `QueueToken` becomes the primary operational control for queue participation, and direct appointment cancellation is barred (`400 Bad Request`, `APPOINTMENT_ALREADY_CHECKED_IN`).
-     - If a checked-in patient voluntarily departs the waiting room, cancellation must be executed on the live `QueueToken` (`POST /api/v1/queue-tokens/:id/cancel` with reason `PATIENT_DEPARTED`), which atomically synchronizes the linked `Appointment.status` to `CANCELLED` (reason `PATIENT_DEPARTED`).
-     - Existing audit history (`TOKEN_CANCELLED`, `APPOINTMENT_CANCELLED`) and reinstatement rules are preserved: the token remains eligible for staff reinstatement if the patient returns while the session is still `OPEN` (up to 2 reinstatements). Once the session is closed, reinstatement is barred.
+     - If a checked-in patient voluntarily departs the waiting room, cancellation is executed on the live `QueueToken` (`POST /api/v1/queue-tokens/:tokenId/cancel` with reason `PATIENT_DEPARTED`), synchronizing the linked `Appointment.status` to `CANCELLED` (reason `PATIENT_DEPARTED`).
+     - Existing audit history (`TOKEN_CANCELLED`, `APPOINTMENT_CANCELLED`) and reinstatement rules are preserved: tokens cancelled with `PATIENT_DEPARTED` remain eligible for staff reinstatement (`ORG_ADMIN` in organization or assigned `PROVIDER`) while the session is `OPEN` (up to 2 reinstatements). Once the session is closed, reinstatement is barred.
 5. **No Duplicate Check-in:**
-   - Once an appointment has checked in and created a `QueueToken`, it can never create another queue token. If a patient leaves and returns, queue reinstatement rules apply to the existing `QueueToken` (up to 2 reinstatements for eligible reasons), preserving audit continuity.
+   - Once an appointment has checked in and created a `QueueToken`, it can never create another queue token. If a patient leaves and returns, queue reinstatement rules apply to the existing `QueueToken` (up to 2 reinstatements for eligible `PATIENT_DEPARTED` only), preserving audit continuity.
 
 ## Alternatives Considered
 - **Single Unified "Booking" Entity:** Rejected because it forces nullable scheduling columns onto walk-ins, conflates scheduled time with check-in time, and creates ambiguity between `NO_SHOW` (never arrived) and `SKIPPED` (arrived but unseated).
